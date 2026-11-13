@@ -18,6 +18,8 @@ import argparse
 import hashlib
 import json
 import logging
+import os
+import unicodedata
 import re
 import shutil
 import subprocess
@@ -257,17 +259,29 @@ _TURN_DETECTION_JS = """    function getTurnRole(el) {
 
 def _notify_hub(payload: Dict[str, Any]) -> None:
     """Best-effort telemetry broadcast to local SSE monitor hub."""
+    token = os.environ.get("REVIEW_MONITOR_TOKEN", "")
+    if len(token) < 32:
+        return
     try:
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             "http://127.0.0.1:8922/update",
             data=data,
-            headers={"Content-Type": "application/json"}
+            headers={"Content-Type": "application/json", "Authorization": "Bearer " + token}
         )
         with urllib.request.urlopen(req, timeout=0.3):
             pass
     except Exception:
         pass
+
+
+def canonical_message(text: str) -> str:
+    """Canonicalize losslessly except CRLF and Unicode NFC; preserve body whitespace."""
+    return unicodedata.normalize("NFC", text.replace("\r\n", "\n").replace("\r", "\n")).strip()
+
+
+def canonical_message_sha(text: str) -> str:
+    return hashlib.sha256(canonical_message(text).encode("utf-8")).hexdigest()
 
 
 def build_check_user_turn_js(request_id: str) -> str:
@@ -623,7 +637,9 @@ class BrowserRelay:
     """Manages browser interaction for ChatGPT review exchange using bsk CLI."""
 
     def __init__(self, bsk_executable: Optional[str] = None):
-        self.bsk = bsk_executable or shutil.which("bsk") or r"C:\Users\ASUS\.local\bin\bsk.exe"
+        self.bsk = bsk_executable or shutil.which("bsk")
+        if not self.bsk:
+            raise BrowserRelayError("bsk executable not found; supply --bsk or install bsk on PATH")
         self._send_clicked = False
 
     def _run_bsk(self, *args: str, timeout: Optional[int] = None) -> subprocess.CompletedProcess[str]:
@@ -852,23 +868,18 @@ class BrowserRelay:
         except Exception:
             return {"exists": False, "status": "EVALUATE_PARSE_ERROR", "raw": res}
 
-        if data.get("exists") and (expected_message_hash or expected_message):
-            user_text = data.get("userText", "")
-            user_hash = hashlib.sha256(user_text.strip().encode("utf-8")).hexdigest()
-            data["user_text_hash"] = user_hash
-            if expected_message_hash and user_hash == expected_message_hash:
-                data["hash_matches"] = True
-            elif expected_message:
-                norm_user = "".join(user_text.split())
-                norm_exp = "".join(expected_message.split())
-                if (norm_user == norm_exp or norm_exp in norm_user or norm_user in norm_exp or request_id in user_text) and len(norm_exp) > 0:
-                    data["hash_matches"] = True
-                    if expected_message_hash:
-                        data["user_text_hash"] = expected_message_hash
-                else:
-                    data["hash_matches"] = False
-            else:
+        if data.get("exists") and (expected_message_hash or expected_message is not None):
+            user_text = data.get("userText")
+            if not isinstance(user_text, str):
                 data["hash_matches"] = False
+                data["status"] = "BLOCKED_MESSAGE_UNVERIFIABLE"
+            else:
+                user_hash = canonical_message_sha(user_text)
+                data["user_text_hash"] = user_hash
+                matches_hash = not expected_message_hash or user_hash == expected_message_hash
+                matches_content = (expected_message is None or
+                                   canonical_message(user_text) == canonical_message(expected_message))
+                data["hash_matches"] = bool(matches_hash and matches_content)
         return data
 
     def send_prompt(
@@ -892,7 +903,7 @@ class BrowserRelay:
         if request_id not in message:
             raise ValueError(f"Message content must explicitly contain request_id: {request_id}")
 
-        expected_hash = expected_message_hash or hashlib.sha256(message.strip().encode("utf-8")).hexdigest()
+        expected_hash = expected_message_hash or canonical_message_sha(message)
         check = self.check_user_turn_exists(
             session_id, request_id, expected_message_hash=expected_hash, expected_message=message
         )
@@ -972,10 +983,11 @@ class BrowserRelay:
                 const raw = atob(window.__relay_b64);
                 const bytes = Uint8Array.from(raw, c => c.charCodeAt(0));
                 const content = new TextDecoder().decode(bytes);
-                const el = document.querySelector('div[contenteditable="true"]') ||
-                           document.querySelector('#prompt-textarea') ||
-                           document.querySelector('textarea');
-                if (!el) return 'NO_EL';
+                const candidates = Array.from(document.querySelectorAll(
+                    'form #prompt-textarea, form [contenteditable="true"], form textarea'
+                ));
+                if (candidates.length !== 1) return 'NO_EL';
+                const el = candidates[0];
                 el.focus();
                 if (el.tagName === 'TEXTAREA') {
                     el.value = content;
@@ -991,7 +1003,9 @@ class BrowserRelay:
                 el.dispatchEvent(new Event('change', { bubbles: true }));
                 return 'INJECTED_' + content.length;
             })()"""
-            self.evaluate(session_id, decode_and_inject_js)
+            injected = self.evaluate(session_id, decode_and_inject_js)
+            if injected.strip('"\'') != f"INJECTED_{len(message)}":
+                raise NotSentError(f"Prompt injection did not confirm exact length: {injected!r}")
             fill_res = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
         except Exception as eval_err:
             logger.warning("evaluate chunked inject failed: %s", eval_err)
@@ -1003,11 +1017,10 @@ class BrowserRelay:
             else:
                 fill_res = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=f"inject_failed: {eval_err}")
         # ProseMirror rich-text normalizes newlines, so strict string equality in bsk fill might warn. Verify actual DOM content:
-        read_back_js = "(() => { const el = document.querySelector('div[contenteditable=\"true\"], textarea'); return el ? (el.innerText || el.value || '') : ''; })()"
+        read_back_js = "(() => { const xs = document.querySelectorAll('form #prompt-textarea, form [contenteditable=\"true\"], form textarea'); return xs.length === 1 ? (xs[0].innerText || xs[0].value || '') : ''; })()"
         actual_text = self.evaluate(session_id, read_back_js)
-        if len(actual_text.strip()) < len(message.strip()) * 0.8:
-            if fill_res.returncode != 0:
-                raise NotSentError(f"Prompt injection via bsk fill failed: {fill_res.stderr.strip() or fill_res.stdout.strip()}")
+        if fill_res.returncode != 0 or canonical_message(actual_text) != canonical_message(message):
+            raise NotSentError("Prompt composer content is not an exact match; refusing to click Send")
 
         time.sleep(0.5)
 
@@ -1057,20 +1070,7 @@ class BrowserRelay:
         send_res = "CLICKED" if click_res.returncode == 0 else "NO_SEND_ACTION"
 
         if send_res not in ("CLICKED", "SUBMITTED"):
-            fallback_js = """(() => {
-    const el = document.querySelector('form [contenteditable="true"]') ||
-               document.querySelector('#prompt-textarea') ||
-               document.activeElement;
-    if (el) {
-        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-        return 'ENTER_SENT';
-    }
-    return 'NO_SEND_ACTION';
-})()"""
-            send_res = self.evaluate(session_id, fallback_js)
-
-        if send_res not in ("CLICKED", "SUBMITTED", "ENTER_SENT"):
-            raise DeliveryError(f"Failed to trigger send action: {send_res}")
+            raise DeliveryError(f"Failed to click a verified send button: {send_res}")
 
         # Verify delivery into formal user turn within delivery_timeout seconds with content hash verification
         start = time.time()
@@ -1127,33 +1127,9 @@ class BrowserRelay:
             "elapsed_sec": 0,
         })
 
-        # Engine 1: Fast Promise In-Memory Self-Inspection (Zero DOM Polling Overhead)
-        try:
-            fast_js = build_fast_promise_js(request_id, timeout_secs=min(timeout_secs, 150))
-            fast_raw = self.evaluate(session_id, fast_js, timeout=min(timeout_secs, 150) + 5)
-            if fast_raw:
-                fast_data = json.loads(fast_raw)
-                if fast_data.get("status") == "COMPLETE" and fast_data.get("text"):
-                    dur = round(time.time() - start, 2)
-                    _notify_hub({
-                        "stage": "COMPLETE",
-                        "request_id": request_id,
-                        "assistant_text": fast_data.get("text"),
-                        "tokens_count": fast_data.get("length", len(fast_data.get("text"))),
-                        "elapsed_sec": dur,
-                    })
-                    return {
-                        "status": "COMPLETE",
-                        "text": fast_data.get("text"),
-                        "length": fast_data.get("length", len(fast_data.get("text"))),
-                        "duration_secs": dur,
-                        "engine": "fast_promise_in_memory",
-                    }
-        except Exception as e:
-            logger.warning("Fast promise engine encountered issue, falling back to legacy poll: %s", e)
-
+        # F004: The unbound page-last-assistant Promise must not be used.
         # Engine 2: Legacy Robust Polling Fallback
-        last_length = -1
+        last_text_sha = None
         stable_count = 0
         last_extract: Dict[str, Any] = {}
 
@@ -1178,23 +1154,25 @@ class BrowserRelay:
             current_length = extract.get("textLength", 0)
             text = extract.get("text", "")
 
-            if not is_generating:
-                if current_length > 0:
-                    has_copy = extract.get("hasCopyButton", False)
-                    has_contract = ('"decision"' in text) or ("chatgpt-review" in text)
-                    min_stable = 2 if (has_copy or has_contract) else 4
-                    if current_length == last_length:
-                        stable_count += 1
-                        if stable_count >= min_stable:
-                            return {
-                                "status": "COMPLETE",
-                                "text": text,
-                                "length": current_length,
-                                "duration_secs": round(time.time() - start, 1),
-                            }
-                    else:
-                        stable_count = 0
-                        last_length = current_length
+            # Copy-button presence is a completion signal from the *target* assistant turn.
+            # A paused stream or a historical answer cannot satisfy this check.
+            if not is_generating and current_length > 0 and extract.get("hasCopyButton", False):
+                digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                if digest == last_text_sha:
+                    stable_count += 1
+                    if stable_count >= 3:
+                        return {
+                            "status": "COMPLETE",
+                            "text": text,
+                            "length": current_length,
+                            "duration_secs": round(time.time() - start, 1),
+                        }
+                else:
+                    stable_count = 0
+                    last_text_sha = digest
+            else:
+                stable_count = 0
+                last_text_sha = None
 
             time.sleep(poll_interval)
 
@@ -1230,7 +1208,7 @@ class BrowserRelay:
         detected_model = (data.get("model") or "").strip()
         detected_thinking = (data.get("thinking_mode") or "").strip()
 
-        if not detected_model:
+        if expected_model and not detected_model:
             return {
                 "verified": False,
                 "status": "BLOCKED_MODEL_UNKNOWN",
@@ -1239,7 +1217,7 @@ class BrowserRelay:
                 "detected_thinking": detected_thinking,
             }
 
-        if not detected_thinking or detected_thinking.lower() in ("enabled", "thinking"):
+        if expected_thinking and (not detected_thinking or detected_thinking.lower() in ("enabled", "thinking")):
             return {
                 "verified": False,
                 "status": "BLOCKED_THINKING_MODE_UNKNOWN",
@@ -1283,8 +1261,13 @@ class BrowserRelay:
         return {
             "verified": True,
             "status": "OK",
-            "model": detected_model,
-            "thinking_mode": detected_thinking,
+            "model_verified": bool(expected_model),
+            "thinking_requested": bool(expected_thinking),
+            "thinking_verified": bool(expected_thinking),
+            "detected_model": detected_model,
+            "detected_thinking": detected_thinking,
+            "model": detected_model if expected_model else None,
+            "thinking_mode": detected_thinking if expected_thinking else None,
         }
 
     def create_new_chat(self, session_id: str) -> Dict[str, Any]:
@@ -1324,7 +1307,7 @@ class BrowserRelay:
         8. Returns BLOCKED if DOM does not support turn structure or sequence is invalid.
         9. Guarantees tab return and session cleanup in finally block; failure is recorded in diagnostics.
         """
-        msg_hash = hashlib.sha256(message.strip().encode("utf-8")).hexdigest()
+        msg_hash = canonical_message_sha(message)
         journal_entry: Dict[str, Any] = {
             "task_id": task_id,
             "request_id": request_id,

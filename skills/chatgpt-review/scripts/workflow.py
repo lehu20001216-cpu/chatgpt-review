@@ -384,20 +384,60 @@ def detect_remote_repo_url(project_path: Path) -> Optional[str]:
     return None
 
 
-def check_commit_pushed(project_path: Path, sha: str, remote: str = "origin") -> bool:
-    """Checks whether the given commit SHA has been pushed to a remote branch."""
+def check_remote_publish_status(
+    project_path: Path, sha: str, remote: str = "origin",
+    expected_repo_url: Optional[str] = None,
+) -> str:
+    """Return PUSHED / UNPUSHED / UNKNOWN using live target remote refs, never cached refs."""
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+        return "UNKNOWN"
     try:
-        proc = subprocess.run(
-            ["git", "branch", "-r", "--contains", sha],
-            cwd=project_path,
-            capture_output=True,
-            text=True,
+        remote_result = subprocess.run(
+            ["git", "remote", "get-url", remote], cwd=project_path,
+            capture_output=True, text=True, timeout=10,
         )
-        if proc.returncode == 0 and proc.stdout.strip():
-            return True
-    except Exception:
-        pass
-    return False
+        if remote_result.returncode != 0:
+            return "UNKNOWN"
+        if expected_repo_url and sanitize_and_normalize_repo_url(remote_result.stdout) != sanitize_and_normalize_repo_url(expected_repo_url):
+            return "UNKNOWN"
+        fresh = subprocess.run(
+            ["git", "ls-remote", "--heads", remote], cwd=project_path,
+            capture_output=True, text=True, timeout=20,
+        )
+        if fresh.returncode != 0:
+            return "UNKNOWN"
+        tips = [line.split()[0] for line in fresh.stdout.splitlines() if len(line.split()) == 2]
+        if not tips:
+            return "UNPUSHED"
+        if sha.lower() in {tip.lower() for tip in tips}:
+            return "PUSHED"
+        # Fetch only the named remote, pruning stale refs; this does not push or alter the worktree.
+        update = subprocess.run(
+            ["git", "fetch", "--no-tags", "--prune", remote], cwd=project_path,
+            capture_output=True, text=True, timeout=90,
+        )
+        if update.returncode != 0:
+            return "UNKNOWN"
+        for tip in tips:
+            check = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", sha, tip], cwd=project_path,
+                capture_output=True, text=True, timeout=10,
+            )
+            if check.returncode == 0:
+                return "PUSHED"
+            if check.returncode not in (0, 1):
+                return "UNKNOWN"
+        return "UNPUSHED"
+    except (OSError, subprocess.TimeoutExpired):
+        return "UNKNOWN"
+
+
+def check_commit_pushed(
+    project_path: Path, sha: str, remote: str = "origin",
+    expected_repo_url: Optional[str] = None,
+) -> bool:
+    """Backward-compatible verified-only boolean; UNKNOWN is never treated as pushed."""
+    return check_remote_publish_status(project_path, sha, remote, expected_repo_url) == "PUSHED"
 
 
 def verify_commit_exists(project_path: Path, sha: str) -> str:
@@ -474,6 +514,19 @@ def update_chat_url(task_dir: Path, new_chat_url: str) -> None:
     save_state(task_dir, state)
 
 
+def validate_execution_timestamp(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise WorkflowError("Test evidence requires a genuine executed_at timestamp with timezone.")
+    stamp = value.strip()
+    try:
+        dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise WorkflowError("Invalid executed_at ISO 8601 timestamp.") from exc
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise WorkflowError("executed_at must include a timezone offset.")
+    return stamp
+
+
 def parse_and_validate_test_evidence(evidence_raw: str, expected_sha: str) -> Dict[str, Any]:
     """Validates structured test evidence. Rejects plain strings like 'PASS'."""
     text = evidence_raw.strip()
@@ -500,11 +553,11 @@ def parse_and_validate_test_evidence(evidence_raw: str, expected_sha: str) -> Di
         cmd = parsed_json.get("command") or parsed_json.get("cmd")
         exit_code = parsed_json.get("exit_code")
         tested_sha = parsed_json.get("tested_sha") or parsed_json.get("sha")
-        executed_at = parsed_json.get("executed_at") or parsed_json.get("timestamp")
+        executed_at = parsed_json.get("executed_at")
 
         if not cmd or not isinstance(cmd, str):
             raise WorkflowError("Structured test evidence JSON missing valid 'command' string.")
-        if exit_code is None or exit_code != 0:
+        if type(exit_code) is not int or exit_code != 0:
             raise WorkflowError(f"Test evidence exit_code must be 0 for passing tests (got: {exit_code}).")
         if not tested_sha or str(tested_sha).strip().lower() != expected_sha.strip().lower():
             raise WorkflowError(
@@ -514,7 +567,8 @@ def parse_and_validate_test_evidence(evidence_raw: str, expected_sha: str) -> Di
             "command": cmd,
             "exit_code": 0,
             "tested_sha": expected_sha,
-            "executed_at": str(executed_at or iso_now()),
+            "executed_at": validate_execution_timestamp(executed_at),
+            "recorded_at": iso_now(),
             "raw_output": text,
             "evidence_hash": compute_hash(text),
         }
@@ -523,8 +577,9 @@ def parse_and_validate_test_evidence(evidence_raw: str, expected_sha: str) -> Di
     cmd_match = re.search(r"(?:command|cmd)\s*[:=]\s*[`\"']?([^`\"'\n\r]+)", text, re.IGNORECASE)
     exit_match = re.search(r"exit_code\s*[:=]\s*(\d+)", text, re.IGNORECASE)
     sha_match = re.search(r"(?:tested_sha|commit|sha)\s*[:=]\s*[`\"']?([0-9a-fA-F]{40})", text, re.IGNORECASE)
+    timestamp_match = re.search(r"^\s*executed_at\s*[:=]\s*[`\"']?([^`\"'\r\n]+)", text, re.IGNORECASE | re.MULTILINE)
 
-    if cmd_match and exit_match and sha_match:
+    if cmd_match and exit_match and sha_match and timestamp_match:
         cmd = cmd_match.group(1).strip()
         ec = int(exit_match.group(1).strip())
         t_sha = sha_match.group(1).strip()
@@ -539,7 +594,8 @@ def parse_and_validate_test_evidence(evidence_raw: str, expected_sha: str) -> Di
             "command": cmd,
             "exit_code": 0,
             "tested_sha": expected_sha,
-            "executed_at": iso_now(),
+            "executed_at": validate_execution_timestamp(timestamp_match.group(1).strip()),
+            "recorded_at": iso_now(),
             "raw_output": text,
             "evidence_hash": compute_hash(text),
         }
@@ -1292,7 +1348,8 @@ def start_workflow(
 
     safe_repo_url = sanitize_and_normalize_repo_url(repo_url) if repo_url else detect_remote_repo_url(root)
     safe_pr_url = pr_url.strip() if pr_url else None
-    commit_pushed = check_commit_pushed(root, head_sha)
+    publish_status = check_remote_publish_status(root, head_sha, expected_repo_url=safe_repo_url)
+    commit_pushed = publish_status == "PUSHED"
 
     with TaskLock(task_dir):
         state: Dict[str, Any] = {
@@ -1306,7 +1363,7 @@ def start_workflow(
             "head_sha": head_sha,
             "repo_url": safe_repo_url,
             "pr_url": safe_pr_url,
-            "commit_publish_status": "PUSHED" if commit_pushed else "PENDING_PUBLISH",
+            "commit_publish_status": publish_status,
             "chat_url": chat_url,
             "previous_chat_urls": [],
             "model": model,
@@ -1616,7 +1673,7 @@ def record_work(
         state["stage"] = STAGE_WAITING_REVIEW
         state["business_stage"] = STAGE_WAITING_REVIEW
         state["blocked_from_stage"] = None
-        state["commit_publish_status"] = "PUSHED" if check_commit_pushed(root, verified_sha) else "PENDING_PUBLISH"
+        state["commit_publish_status"] = check_remote_publish_status(root, verified_sha, expected_repo_url=state.get("repo_url"))
         state["round"] = state.get("round", 0) + 1
         retire_completed_transaction(state)
         state["next_action"] = "Run workflow exchange to send review request to ChatGPT."
@@ -1967,8 +2024,8 @@ def execute_exchange(
             return {"status": "BLOCKED", "reason": "Legacy repair-limit state requires workflow resume migration and a user decision."}
 
         # Source identity verification at exchange entry point
-        if check_commit_pushed(root, state.get("head_sha", "")):
-            state["commit_publish_status"] = "PUSHED"
+        state["commit_publish_status"] = check_remote_publish_status(
+            root, state.get("head_sha", ""), expected_repo_url=state.get("repo_url"))
         is_plan_stage = (effective_stage == STAGE_WAITING_PLAN)
         commit_pushed = (state.get("commit_publish_status") == "PUSHED")
         allow_untracked = is_plan_stage and commit_pushed
@@ -2242,8 +2299,17 @@ def execute_exchange(
 
         # Save raw response to logs
         resp_file = logs_dir / f"round-{expected_round}-{req_kind}-chatgpt.txt"
-        resp_file.write_text(raw_response, encoding="utf-8")
-        (logs_dir / f"round-{expected_round}-chatgpt.txt").write_text(raw_response, encoding="utf-8")
+        raw_bytes = raw_response.encode("utf-8")
+        resp_tmp = resp_file.with_suffix(".tmp")
+        resp_tmp.write_bytes(raw_bytes)
+        os.replace(resp_tmp, resp_file)
+        (logs_dir / f"round-{expected_round}-chatgpt.txt").write_bytes(raw_bytes)
+        if active_tx.get("delivery_status") != "CONFIRMED_USER_TURN":
+            raise WorkflowError("Cannot persist authoritative response without confirmed delivery")
+        active_tx["raw_response_path"] = f"logs/round-{expected_round}-{req_kind}-chatgpt.txt"
+        active_tx["raw_response_sha256"] = hashlib.sha256(raw_bytes).hexdigest()
+        state["active_transaction"] = active_tx
+        save_state(task_dir, state)
 
         # Parse and validate response
         eff_parse_stage = (
@@ -2432,6 +2498,32 @@ def cmd_reparse(
             expected_kind = "review"
             expected_round = state.get("round", 1)
 
+        # F005: only a blocked, unapplied, confirmed transaction can be reparsed.
+        if state.get("stage") != STAGE_BLOCKED:
+            raise WorkflowError("Reparse is only allowed after a blocked response parse.")
+        tx = state.get("active_transaction")
+        if not isinstance(tx, dict) or tx.get("applied"):
+            raise WorkflowError("No unapplied authoritative response transaction to reparse.")
+        if (tx.get("delivery_status") != "CONFIRMED_USER_TURN"
+                or tx.get("round") != expected_round
+                or tx.get("kind") != expected_kind
+                or str(tx.get("head_sha") or "").lower() != str(state.get("head_sha") or "").lower()
+                or not tx.get("request_id")
+                or (tx.get("chat_url") and tx.get("chat_url") != state.get("chat_url"))):
+            raise WorkflowError("Reparse transaction identity / delivery status mismatch.")
+        canonical_log = f"logs/round-{expected_round}-{expected_kind}-chatgpt.txt"
+        if tx.get("raw_response_path") != canonical_log:
+            raise WorkflowError("No pinned response log for this exact transaction.")
+        raw_hash = tx.get("raw_response_sha256")
+        if not isinstance(raw_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", raw_hash):
+            raise WorkflowError("No authoritative raw-response digest; legacy response needs verification.")
+        canonical_file = task_dir / canonical_log
+        if canonical_file.is_symlink() or not canonical_file.is_file():
+            raise WorkflowError("Authoritative raw response log missing/unsafe.")
+        original_bytes = canonical_file.read_bytes()
+        if hashlib.sha256(original_bytes).hexdigest() != raw_hash:
+            raise WorkflowError("Authoritative raw response log changed since delivery.")
+
         raw_text = None
         logs_dir = task_dir / "logs"
         if file_path:
@@ -2452,6 +2544,9 @@ def cmd_reparse(
                     break
             if raw_text is None:
                 raise WorkflowError(f"No saved response file found for round {expected_round} in {logs_dir}.")
+
+        if raw_text.encode("utf-8") != original_bytes:
+            raise WorkflowError("Reparse file differs from the pinned authoritative response.")
 
         parsed = parse_and_validate_review_response(
             response_text=raw_text,

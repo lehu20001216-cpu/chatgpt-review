@@ -6,6 +6,9 @@ Provides:
   - GET /: single-page modern dashboard with live typewriter, timeline & status pills
 """
 import http.server
+import base64
+import hmac
+import os
 import json
 import threading
 import time
@@ -219,91 +222,140 @@ HTML_DASHBOARD = """<!DOCTYPE html>
 </html>
 """
 
+def _auth_token():
+    return os.environ.get("REVIEW_MONITOR_TOKEN", "")
+
+
+def public_state():
+    # Never expose full prompt/reply content in the default SSE payload.
+    public = {k: CURRENT_STATE.get(k) for k in (
+        "stage", "tokens_count", "start_time", "elapsed_sec", "last_update")}
+    public["request_id"] = str(CURRENT_STATE.get("request_id", ""))[:12]
+    if os.environ.get("REVIEW_MONITOR_INCLUDE_REPLY") == "1":
+        public["assistant_text"] = CURRENT_STATE.get("assistant_text", "")
+    return public
+
+
 class MonitorHandler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, format, *args):
+    def log_message(self, fmt, *args):
         pass
 
-    def do_GET(self):
-        if self.path == '/':
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/html; charset=utf-8')
-            self.end_headers()
-            self.wfile.write(HTML_DASHBOARD.encode('utf-8'))
-        elif self.path == '/events':
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Connection', 'keep-alive')
-            self.send_header('Access-Control-Allow-Origin', '*')
-            self.end_headers()
-            
-            # 立即发送当前初始状态
-            initial_msg = f"data: {json.dumps(CURRENT_STATE)}\\n\\n"
-            try:
-                self.wfile.write(initial_msg.encode('utf-8'))
-                self.wfile.flush()
-            except Exception:
-                return
+    def _deny(self, code=401):
+        self.send_response(code)
+        if code == 401:
+            self.send_header("WWW-Authenticate", 'Basic realm="Local review monitor"')
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
-            with CLIENTS_LOCK:
-                CLIENTS.append(self)
-                
-            # 保持长连接
-            while True:
-                try:
-                    time.sleep(1)
-                    # 发送轻量保活 ping
-                    self.wfile.write(b": keepalive\\n\\n")
-                    self.wfile.flush()
-                except Exception:
-                    with CLIENTS_LOCK:
-                        if self in CLIENTS:
-                            CLIENTS.remove(self)
-                    break
-        else:
-            self.send_response(404)
+    def _basic_authorized(self):
+        token = _auth_token()
+        if not token:
+            return False
+        expected = "Basic " + base64.b64encode(("monitor:" + token).encode()).decode()
+        return hmac.compare_digest(self.headers.get("Authorization", ""), expected)
+
+    def _bearer_authorized(self):
+        token = _auth_token()
+        return bool(token) and hmac.compare_digest(
+            self.headers.get("Authorization", ""), "Bearer " + token)
+
+    def do_GET(self):
+        if self.path not in ("/", "/events"):
+            return self._deny(404)
+        if not self._basic_authorized():
+            return self._deny()
+        if self.path == "/":
+            content = HTML_DASHBOARD.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(content)))
             self.end_headers()
+            return self.wfile.write(content)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        msg = f"data: {json.dumps(public_state())}\n\n".encode("utf-8")
+        try:
+            self.wfile.write(msg)
+            self.wfile.flush()
+        except (OSError, ConnectionError):
+            return
+        with CLIENTS_LOCK:
+            CLIENTS.append(self)
+        try:
+            while True:
+                time.sleep(1)
+                self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+        except (OSError, ConnectionError):
+            pass
+        finally:
+            with CLIENTS_LOCK:
+                if self in CLIENTS:
+                    CLIENTS.remove(self)
 
     def do_POST(self):
-        if self.path == '/update':
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length)
-            try:
-                payload = json.loads(body.decode('utf-8'))
-                CURRENT_STATE.update(payload)
-                CURRENT_STATE["last_update"] = time.time()
-                
-                # 广播给所有已连接的 SSE 客户端
-                sse_data = f"data: {json.dumps(CURRENT_STATE)}\\n\\n".encode('utf-8')
-                with CLIENTS_LOCK:
-                    dead = []
-                    for c in CLIENTS:
-                        try:
-                            c.wfile.write(sse_data)
-                            c.wfile.flush()
-                        except Exception:
-                            dead.append(c)
-                    for d in dead:
-                        CLIENTS.remove(d)
-                
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(b'{"status":"ok"}')
-            except Exception as e:
-                self.send_response(500)
-                self.end_headers()
-        else:
-            self.send_response(404)
-            self.end_headers()
+        if self.path != "/update":
+            return self._deny(404)
+        if not self._bearer_authorized():
+            return self._deny()
+        origin = self.headers.get("Origin")
+        if origin and origin not in (
+            f"http://127.0.0.1:{self.server.server_port}",
+            f"http://localhost:{self.server.server_port}",
+        ):
+            return self._deny(403)
+        try:
+            n = int(self.headers.get("Content-Length", "-1"))
+        except ValueError:
+            return self._deny(400)
+        if not 0 < n <= 65536:
+            return self._deny(413)
+        try:
+            payload = json.loads(self.rfile.read(n).decode("utf-8"))
+        except (ValueError, UnicodeError):
+            return self._deny(400)
+        if not isinstance(payload, dict):
+            return self._deny(400)
+        allowed = set(CURRENT_STATE) - {"last_update"}
+        if any(k not in allowed for k in payload):
+            return self._deny(400)
+        with CLIENTS_LOCK:
+            CURRENT_STATE.update(payload)
+            CURRENT_STATE["last_update"] = time.time()
+            sse = f"data: {json.dumps(public_state())}\n\n".encode("utf-8")
+            dead = []
+            for client in CLIENTS:
+                try:
+                    client.wfile.write(sse)
+                    client.wfile.flush()
+                except (OSError, ConnectionError):
+                    dead.append(client)
+            for client in dead:
+                CLIENTS.remove(client)
+        result = b'{"status":"ok"}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(result)))
+        self.end_headers()
+        self.wfile.write(result)
 
-def main():
-    server = http.server.ThreadingHTTPServer(('127.0.0.1', PORT), MonitorHandler)
-    print(f"SSE Live Monitor Hub running on http://127.0.0.1:{PORT}")
-    try:
+
+def main(argv=None):
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=PORT)
+    args = parser.parse_args(argv)
+    if len(_auth_token()) < 32:
+        parser.error("Set REVIEW_MONITOR_TOKEN to at least 32 random characters")
+    with http.server.ThreadingHTTPServer(("127.0.0.1", args.port), MonitorHandler) as server:
         server.serve_forever()
-    except KeyboardInterrupt:
-        server.server_close()
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()

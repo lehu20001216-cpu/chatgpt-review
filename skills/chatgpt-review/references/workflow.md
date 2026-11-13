@@ -131,3 +131,8 @@ python skills/chatgpt-review/scripts/workflow.py resume --project .
 发送前落盘持久事务 `active_transaction`。未知送达时先核对 DOM 中原正式 user turn，确认存在才收取回复，避免重复发送。通过 `TaskLock`（Windows `msvcrt` / Unix `fcntl`）提供进程级互斥锁；同一任务并发操作时报告 busy（exit code 5）。
 
 `record-work` 需要结构化证据（执行命令、`exit_code`、`tested_sha` 与时间戳），且必须与待记录的版本一致。提交后代码变动或 HEAD 移动时，原审查和测试证据不能代表新版本。
+
+
+### 固定 SHA 的安全加固约束
+
+远端发布标记只能来自配置的真实目标 remote 的新鲜引用，离线/无法验证时是 UNKNOWN，不得沿用缓存的 PUSHED。`reparse` 仅重析与已确认投递事务绑定的原始回复（路径+SHA-256），不得将外部 JSON 直接提升为 GPT feedback。测试证据的 `executed_at` 是带时区 ISO 8601 的真实执行时间，缺失则拒绝，不再补写解析时间。
