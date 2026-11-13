@@ -180,6 +180,50 @@ class BrowserGuardTests(unittest.TestCase):
                 with self.assertRaises(br.BrowserRelayError):
                     br.BrowserRelay()
 
+    def test_f015_whitespace_changed_message_rejected(self):
+        relay = FakeRelay()
+        expected_message = 'request_id=R\nDo not send'
+        relay.value = 'request_id=R\nDonot send'
+        data = relay.check_user_turn_exists(
+            's',
+            'R',
+            expected_message_hash=br.canonical_message_sha(expected_message),
+            expected_message=expected_message,
+        )
+        self.assertFalse(data['hash_matches'])
+        with mock.patch.object(br, '_notify_hub'):
+            with self.assertRaises(br.DeliveryError):
+                relay.send_prompt('s', expected_message, 'R')
+
+    def test_evaluate_retries_control_context_with_auto_and_expect(self):
+        relay = br.BrowserRelay(bsk_executable='bsk')
+        recorded_cmds = []
+
+        def fake_run_bsk(*args, timeout=15):
+            recorded_cmds.append(args)
+            if args[:2] == ('cooperate', '--session') and 'sync' in args:
+                if '--policy' in args and args[args.index('--policy') + 1] == 'target':
+                    return subprocess.CompletedProcess(args, 0, stdout=json.dumps({'context_id': 'ctx-1', 'observation_id': 'obs-1'}), stderr='')
+                return subprocess.CompletedProcess(args, 0, stdout=json.dumps({'context_id': 'ctx-2', 'observation_id': 'obs-2'}), stderr='')
+            if args[0] == 'evaluate':
+                if '--observation' in args:
+                    return subprocess.CompletedProcess(args, 1, stdout='', stderr='error: the control context no longer belongs to the current document or control state')
+                return subprocess.CompletedProcess(args, 0, stdout='OK_RESULT', stderr='')
+            return subprocess.CompletedProcess(args, 0, stdout='', stderr='')
+
+        with mock.patch.object(relay, '_run_bsk', side_effect=fake_run_bsk), \
+             mock.patch('time.sleep'):
+            res = relay.evaluate('sess-1', '(() => "OK_RESULT")()')
+
+        self.assertEqual(res, 'OK_RESULT')
+        eval_cmds = [c for c in recorded_cmds if c[0] == 'evaluate']
+        self.assertEqual(len(eval_cmds), 2)
+        self.assertIn('--observation', eval_cmds[0])
+        self.assertNotIn('--observation', eval_cmds[1])
+        self.assertIn('--expect', eval_cmds[1])
+        sync_cmds = [c for c in recorded_cmds if c[:2] == ('cooperate', '--session') and 'sync' in c]
+        self.assertEqual(sync_cmds[1][sync_cmds[1].index('--policy') + 1], 'auto')
+
 
 if __name__ == '__main__':
     unittest.main()

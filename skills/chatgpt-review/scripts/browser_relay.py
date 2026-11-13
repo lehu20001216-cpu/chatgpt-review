@@ -834,7 +834,7 @@ class BrowserRelay:
         # BSK 0.4.x requires active cooperation context and observation on shared tabs
         for attempt in range(3):
             self._run_bsk("cooperate", "--session", session_id, "wait", "--timeout-ms", "1000", timeout=5)
-            policy = "target" if attempt == 0 else "unverified"
+            policy = "target" if attempt == 0 else "auto"
             sync_args = ["cooperate", "--session", session_id, "sync", "--policy", policy]
             if policy == "target":
                 sync_args.append("--settle")
@@ -848,8 +848,10 @@ class BrowserRelay:
                     obs_id = sync_json.get("observation_id") or sync_json.get("observation", {}).get("observation_id")
                     if ctx_id:
                         cmd.extend(["--context", str(ctx_id)])
-                    if obs_id:
+                    if attempt == 0 and obs_id:
                         cmd.extend(["--observation", str(obs_id)])
+                    elif attempt > 0:
+                        cmd.extend(["--expect", "[]"])
                 except Exception:
                     pass
             cmd.append(expression)
@@ -859,7 +861,15 @@ class BrowserRelay:
                 return proc.stdout.strip()
             
             err = proc.stderr.lower()
-            if "observation" in err or "user has control" in err or "revoked" in err or "changed" in err:
+            if (
+                "observation" in err
+                or "user has control" in err
+                or "revoked" in err
+                or "changed" in err
+                or "control context" in err
+                or "control state" in err
+                or "cooperate sync" in err
+            ):
                 time.sleep(1.5)
                 continue
             break
@@ -897,16 +907,6 @@ class BrowserRelay:
                 data["user_text_hash"] = user_hash
                 matches_hash = not expected_message_hash or user_hash == expected_message_hash
                 matches_content = (expected_message is None or c_user == canonical_message(expected_message))
-                if not (matches_hash and matches_content) and expected_message is not None:
-                    # ChatGPT ProseMirror/DOM rendering may collapse blank lines or insert tag-boundary spaces.
-                    c_user_nowhitespace = re.sub(r"\s+", "", c_user)
-                    c_exp_nowhitespace = re.sub(r"\s+", "", canonical_message(expected_message))
-                    if c_user_nowhitespace == c_exp_nowhitespace and (
-                        not expected_message_hash
-                        or canonical_message_sha(expected_message) == expected_message_hash
-                    ):
-                        matches_hash = True
-                        matches_content = True
                 data["hash_matches"] = bool(matches_hash and matches_content)
         return data
 
