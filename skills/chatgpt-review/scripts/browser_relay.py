@@ -1229,11 +1229,31 @@ class BrowserRelay:
         last_text_sha = None
         stable_count = 0
         last_extract: Dict[str, Any] = {}
+        consecutive_errors = 0
+        last_error: Optional[str] = None
+        max_consecutive_errors = 3
 
         while time.time() - start < timeout_secs:
             try:
                 extract = self.extract_response_for_request(session_id, request_id)
-            except BrowserRelayError:
+                consecutive_errors = 0
+                last_error = None
+            except BrowserRelayError as exc:
+                consecutive_errors += 1
+                last_error = str(exc)
+                stable_count = 0
+                last_text_sha = None
+                if consecutive_errors >= max_consecutive_errors:
+                    return {
+                        "status": "BLOCKED_BROWSER_EVALUATION",
+                        "reason": f"Persistent BrowserRelayError ({consecutive_errors} consecutive failures): {last_error}",
+                        "error": last_error,
+                        "diagnostic": {
+                            "consecutive_errors": consecutive_errors,
+                            "last_error": last_error,
+                        },
+                        "duration_secs": round(time.time() - start, 1),
+                    }
                 time.sleep(poll_interval)
                 continue
             last_extract = extract

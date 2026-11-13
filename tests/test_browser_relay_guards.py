@@ -318,6 +318,40 @@ console.log(res);
         expected_raw = 'REQ-F018\nA\n\nB'
         self.assertEqual(br.canonical_message_sha(data.get('userText')), br.canonical_message_sha(expected_raw))
 
+    def test_f019_persistent_browser_error_reports_blocked(self):
+        """F-019: Persistent BrowserRelayError reports BLOCKED_BROWSER_EVALUATION with cause."""
+        relay = FakeRelay()
+        with mock.patch.object(relay, 'extract_response_for_request', side_effect=br.BrowserRelayError('browser session revoked')), \
+             mock.patch.object(br, '_notify_hub'):
+            res = relay.wait_for_response('s', 'req-f019', timeout_secs=10, poll_interval=0.001)
+
+        self.assertEqual(res.get('status'), 'BLOCKED_BROWSER_EVALUATION')
+        self.assertIn('browser session revoked', res.get('reason', ''))
+        self.assertEqual(res.get('error'), 'browser session revoked')
+        self.assertEqual(res.get('diagnostic', {}).get('consecutive_errors'), 3)
+
+    def test_f019_transient_browser_error_recovers(self):
+        """F-019: Transient BrowserRelayError does not block if extraction recovers within limit."""
+        relay = FakeRelay()
+        complete_payload = {
+            'status': 'OK',
+            'text': 'recovered response',
+            'textLength': 18,
+            'isGenerating': False,
+            'hasCopyButton': True,
+        }
+        with mock.patch.object(relay, 'extract_response_for_request', side_effect=[
+            br.BrowserRelayError('transient sync collision'),
+            complete_payload,
+            complete_payload,
+            complete_payload,
+            complete_payload,
+        ]), mock.patch.object(br, '_notify_hub'):
+            res = relay.wait_for_response('s', 'req-f019-transient', timeout_secs=10, poll_interval=0.001)
+
+        self.assertEqual(res.get('status'), 'COMPLETE')
+        self.assertEqual(res.get('text'), 'recovered response')
+
 
 if __name__ == '__main__':
     unittest.main()
