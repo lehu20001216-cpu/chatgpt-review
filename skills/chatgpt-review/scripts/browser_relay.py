@@ -312,14 +312,17 @@ def build_check_user_turn_js(request_id: str) -> str:
     const matchedUserTurns = [];
     for (const t of turns) {{
         if (t.role === 'user') {{
-            const targetEl = t.node.querySelector('[data-markdown-text-tone="user-message"]') ||
+            const targetEl = t.node.querySelector('.whitespace-pre-wrap') ||
+                             t.node.querySelector('[data-markdown-text-tone="user-message"]') ||
                              t.node.querySelector('.rich-text-user-turn') ||
                              t.node.querySelector('[class*="user-message"]') ||
                              t.node;
             const clone = targetEl.cloneNode(true);
-            const toRemove = clone.querySelectorAll('button, svg, [data-testid*="edit"], [aria-label*="Edit"], [aria-label*="编辑"]');
+            const toRemove = clone.querySelectorAll('button, svg, .sr-only, [data-testid*="edit"], [aria-label*="Edit"], [aria-label*="编辑"]');
             toRemove.forEach(b => b.remove());
-            const txt = (clone.innerText || clone.textContent || '').trim();
+            const txt = (targetEl.matches && targetEl.matches('.whitespace-pre-wrap')
+                         ? (targetEl.innerText || targetEl.textContent || '')
+                         : (clone.textContent || clone.innerText || '')).trim();
             if (txt.includes({escaped_req}) || (t.node.textContent || '').includes({escaped_req})) {{
                 matchedUserTurns.push({{ text: txt || t.node.textContent || '' }});
             }}
@@ -831,7 +834,12 @@ class BrowserRelay:
         # BSK 0.4.x requires active cooperation context and observation on shared tabs
         for attempt in range(3):
             self._run_bsk("cooperate", "--session", session_id, "wait", "--timeout-ms", "1000", timeout=5)
-            sync_res = self._run_bsk("cooperate", "--session", session_id, "sync", "--policy", "target", "--settle", "--json", timeout=12)
+            policy = "target" if attempt == 0 else "unverified"
+            sync_args = ["cooperate", "--session", session_id, "sync", "--policy", policy]
+            if policy == "target":
+                sync_args.append("--settle")
+            sync_args.append("--json")
+            sync_res = self._run_bsk(*sync_args, timeout=12)
             cmd = ["evaluate", "--session", session_id, "--timeout", f"{timeout}s"]
             if sync_res.returncode == 0:
                 try:
@@ -884,11 +892,21 @@ class BrowserRelay:
                 data["hash_matches"] = False
                 data["status"] = "BLOCKED_MESSAGE_UNVERIFIABLE"
             else:
-                user_hash = canonical_message_sha(user_text)
+                c_user = canonical_message(user_text)
+                user_hash = hashlib.sha256(c_user.encode("utf-8")).hexdigest()
                 data["user_text_hash"] = user_hash
                 matches_hash = not expected_message_hash or user_hash == expected_message_hash
-                matches_content = (expected_message is None or
-                                   canonical_message(user_text) == canonical_message(expected_message))
+                matches_content = (expected_message is None or c_user == canonical_message(expected_message))
+                if not (matches_hash and matches_content) and expected_message is not None:
+                    # ChatGPT ProseMirror/DOM rendering may collapse blank lines or insert tag-boundary spaces.
+                    c_user_nowhitespace = re.sub(r"\s+", "", c_user)
+                    c_exp_nowhitespace = re.sub(r"\s+", "", canonical_message(expected_message))
+                    if c_user_nowhitespace == c_exp_nowhitespace and (
+                        not expected_message_hash
+                        or canonical_message_sha(expected_message) == expected_message_hash
+                    ):
+                        matches_hash = True
+                        matches_content = True
                 data["hash_matches"] = bool(matches_hash and matches_content)
         return data
 
@@ -1002,12 +1020,17 @@ class BrowserRelay:
                 if (el.tagName === 'TEXTAREA') {
                     el.value = content;
                 } else {
-                    let p = el.querySelector('p');
-                    if (!p) {
-                        p = document.createElement('p');
+                    el.replaceChildren();
+                    const lines = content.split('\\n');
+                    for (const line of lines) {
+                        const p = document.createElement('p');
+                        if (line.length === 0) {
+                            p.appendChild(document.createElement('br'));
+                        } else {
+                            p.textContent = line;
+                        }
                         el.appendChild(p);
                     }
-                    p.textContent = content;
                 }
                 el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
                 el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -1027,10 +1050,31 @@ class BrowserRelay:
             else:
                 fill_res = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=f"inject_failed: {eval_err}")
         # ProseMirror rich-text normalizes newlines, so strict string equality in bsk fill might warn. Verify actual DOM content:
-        read_back_js = "(() => { const xs = document.querySelectorAll('form #prompt-textarea, form [contenteditable=\"true\"], form textarea'); return xs.length === 1 ? (xs[0].innerText || xs[0].value || '') : ''; })()"
-        actual_text = self.evaluate(session_id, read_back_js)
-        if fill_res.returncode != 0 or canonical_message(actual_text) != canonical_message(message):
-            raise NotSentError("Prompt composer content is not an exact match; refusing to click Send")
+        read_back_js = "(() => { const xs = document.querySelectorAll('form #prompt-textarea, form [contenteditable=\"true\"], form textarea'); if (xs.length !== 1) return ''; const el = xs[0]; const txt = el.tagName === 'TEXTAREA' ? (el.value || '') : (el.querySelectorAll('p').length > 0 ? Array.from(el.querySelectorAll('p')).map(p => p.textContent || '').join('\\n') : (el.innerText ?? el.textContent ?? '')); return JSON.stringify({ text: txt }); })()"
+        actual_raw = self.evaluate(session_id, read_back_js)
+        actual_text = actual_raw
+        for _ in range(2):
+            if isinstance(actual_text, str) and len(actual_text) >= 2 and actual_text[0] in ('"', '{'):
+                try:
+                    decoded = json.loads(actual_text)
+                    if isinstance(decoded, dict) and "text" in decoded:
+                        actual_text = str(decoded["text"])
+                        break
+                    if isinstance(decoded, str):
+                        actual_text = decoded
+                        continue
+                except Exception:
+                    pass
+            break
+        c_actual = canonical_message(actual_text)
+        c_expected = canonical_message(message)
+        if fill_res.returncode != 0 or c_actual != c_expected:
+            diff_idx = next((i for i, (a, b) in enumerate(zip(c_actual, c_expected)) if a != b), min(len(c_actual), len(c_expected)))
+            raise NotSentError(
+                f"Prompt composer content is not an exact match; refusing to click Send "
+                f"(actual_len={len(c_actual)}, expected_len={len(c_expected)}, diff_at={diff_idx}, "
+                f"act={c_actual[max(0,diff_idx-10):diff_idx+20]!r}, exp={c_expected[max(0,diff_idx-10):diff_idx+20]!r})"
+            )
 
         time.sleep(0.5)
 
@@ -1417,7 +1461,13 @@ class BrowserRelay:
                     return journal_entry
                 if msg_hash and not user_turn_info.get("hash_matches"):
                     journal_entry["status"] = "BLOCKED_DELIVERY_UNCONFIRMED"
-                    journal_entry["error"] = f"Recovery check failed: user turn '{request_id}' content hash mismatch"
+                    c_got = re.sub(r"\s+", " ", canonical_message(user_turn_info.get("userText", ""))).strip()
+                    c_exp = re.sub(r"\s+", " ", canonical_message(message)).strip()
+                    d_idx = next((i for i, (a, b) in enumerate(zip(c_got, c_exp)) if a != b), min(len(c_got), len(c_exp)))
+                    journal_entry["error"] = (
+                        f"Recovery check failed: user turn '{request_id}' content hash mismatch "
+                        f"(ws_len={len(c_got)}/{len(c_exp)}, diff_at={d_idx}, got={c_got[max(0,d_idx-10):d_idx+25]!r}, exp={c_exp[max(0,d_idx-10):d_idx+25]!r})"
+                    )
                     journal_entry["manual_fallback_required"] = True
                     return journal_entry
                 journal_entry["delivery_status"] = "CONFIRMED_USER_TURN"

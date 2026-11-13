@@ -49,12 +49,19 @@ class ReparseSecurityTests(unittest.TestCase):
         self.assertNotEqual(state['stage'], wf.STAGE_WAITING_USER_DECISION)
 
     def test_f005_reparse_modified_raw_log_rejected(self):
+        msg = 'req-task-x-r1-review\nfull review request'
         self.state['active_transaction'] = {
-            'request_id':'req-x', 'kind':'review','round':1,'head_sha':SHA,
-            'delivery_status':'CONFIRMED_USER_TURN','applied':False,
-            'chat_url':self.state['chat_url'],
-            'raw_response_path':'logs/round-1-review-chatgpt.txt',
-            'raw_response_sha256':hashlib.sha256(b'legitimate original').hexdigest(),
+            'request_id': 'req-task-x-r1-review',
+            'kind': 'review',
+            'round': 1,
+            'head_sha': SHA,
+            'message': msg,
+            'message_hash': wf.compute_hash(msg),
+            'delivery_status': 'CONFIRMED_USER_TURN',
+            'applied': False,
+            'chat_url': self.state['chat_url'],
+            'raw_response_path': 'logs/round-1-review-chatgpt.txt',
+            'raw_response_sha256': hashlib.sha256(b'legitimate original').hexdigest(),
         }
         wf.save_state(self.task, self.state)
         with self.assertRaisesRegex(wf.WorkflowError, 'changed'):
@@ -100,11 +107,14 @@ class ReparseSecurityTests(unittest.TestCase):
         )
         raw_bytes = valid_reply.encode('utf-8')
         self.file.write_bytes(raw_bytes)
+        msg = 'req-task-x-r1-review\nfull review request'
         self.state['active_transaction'] = {
             'request_id': 'req-task-x-r1-review',
             'kind': 'review',
             'round': 1,
             'head_sha': SHA,
+            'message': msg,
+            'message_hash': wf.compute_hash(msg),
             'delivery_status': 'CONFIRMED_USER_TURN',
             'applied': False,
             'chat_url': self.state['chat_url'],
@@ -121,6 +131,88 @@ class ReparseSecurityTests(unittest.TestCase):
         self.assertTrue(updated['active_transaction']['applied'])
         self.assertIsNotNone(updated.get('last_feedback'))
         self.assertEqual(updated['last_feedback']['decision'], 'CHANGES_REQUESTED')
+        fb_id = updated['last_feedback']['feedback_id']
+
+        with self.assertRaises(wf.WorkflowError):
+            wf.cmd_reparse(self.root, task_id='task-x')
+
+        with mock.patch.object(wf, 'verify_source_identity'), \
+             mock.patch.object(wf, 'check_remote_publish_status', return_value='PUSHED'):
+            wf.decide_user_feedback(
+                project=self.root,
+                task_id='task-x',
+                feedback_id=fb_id,
+                decision='CONTINUE',
+                instructions='Fix selected finding',
+                finding_ids=['F-001'],
+            )
+        after_decide = wf.load_state(self.task)
+        self.assertEqual(after_decide['stage'], wf.STAGE_WAITING_FIX_OR_DIAGNOSIS)
+
+    def test_f014_reparse_rejects_incomplete_transaction(self):
+        valid_reply = (
+            'Reviewed.\n\n'
+            '```json:chatgpt-review\n'
+            + json.dumps({
+                'task_id': 'task-x',
+                'round': 1,
+                'reviewed_head_sha': SHA,
+                'decision': 'CHANGES_REQUESTED',
+                'findings': [{
+                    'id': 'F-001',
+                    'description': 'Sample',
+                    'severity': 'P2',
+                    'file': 'skills/chatgpt-review/scripts/workflow.py',
+                    'line': 10,
+                    'evidence': 'Direct.',
+                }],
+                'next_action': 'Await user.',
+            })
+            + '\n```\n'
+        )
+        raw_bytes = valid_reply.encode('utf-8')
+        self.file.write_bytes(raw_bytes)
+        self.state['active_transaction'] = {
+            'request_id': 'req-task-x-r1-review',
+            'kind': 'review',
+            'round': 1,
+            'head_sha': SHA,
+            'delivery_status': 'CONFIRMED_USER_TURN',
+            'applied': False,
+            'chat_url': self.state['chat_url'],
+            'raw_response_path': 'logs/round-1-review-chatgpt.txt',
+            'raw_response_sha256': hashlib.sha256(raw_bytes).hexdigest(),
+        }
+        wf.save_state(self.task, self.state)
+        with self.assertRaises((wf.WorkflowError, wf.DeliveryError)):
+            wf.cmd_reparse(self.root, task_id='task-x')
+        after = wf.load_state(self.task)
+        self.assertIsNone(after.get('last_feedback'))
+        self.assertNotEqual(after['stage'], wf.STAGE_WAITING_USER_DECISION)
+
+    def test_f013_execute_exchange_dry_run_skips_fetch_and_preserves_state(self):
+        (self.task / 'TASK_BRIEF.md').write_text('# Task\n\nDry run check.\n', encoding='utf-8')
+        self.state.update({
+            'stage': wf.STAGE_WAITING_PLAN,
+            'business_stage': wf.STAGE_WAITING_PLAN,
+            'blocked_from_stage': None,
+            'planning_attempt': 1,
+            'repo_url': 'https://github.com/example/repo',
+            'active_transaction': None,
+        })
+        wf.save_state(self.task, self.state)
+        before_state = wf.load_state(self.task)
+
+        with mock.patch.object(wf, 'check_remote_publish_status', return_value='UNKNOWN') as mock_remote, \
+             mock.patch.object(wf, 'verify_source_identity'), \
+             mock.patch.object(wf, 'BrowserRelay', side_effect=AssertionError('should not instantiate BrowserRelay')):
+            res = wf.execute_exchange(self.task, dry_run=True)
+
+        self.assertEqual(res['status'], 'DRY_RUN')
+        mock_remote.assert_called_once()
+        self.assertIs(mock_remote.call_args.kwargs.get('allow_fetch'), False)
+        after_state = wf.load_state(self.task)
+        self.assertEqual(before_state, after_state)
 
     def test_f011_missing_bsk_blocks_without_send_attempted_and_allows_retry(self):
         (self.task / 'TASK_BRIEF.md').write_text('# Task\n\nFix F-011.\n', encoding='utf-8')

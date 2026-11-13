@@ -159,6 +159,27 @@ class BrowserGuardTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(sum(call[0]=='click' for call in calls),1)
 
+    def test_f011_bsk_executable_selection_and_invalid_path_rejected(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            arg_bsk = pathlib.Path(tmp) / 'arg_bsk.exe'
+            env_bsk = pathlib.Path(tmp) / 'env_bsk.exe'
+            arg_bsk.write_text('', encoding='utf-8')
+            env_bsk.write_text('', encoding='utf-8')
+
+            with mock.patch.dict(os.environ, {'CHATGPT_REVIEW_BSK': str(env_bsk)}), \
+                 mock.patch('shutil.which', return_value=None):
+                r_arg = br.BrowserRelay(bsk_executable=str(arg_bsk))
+                self.assertEqual(r_arg.bsk, str(arg_bsk))
+                r_env = br.BrowserRelay()
+                self.assertEqual(r_env.bsk, str(env_bsk))
+
+            with mock.patch.dict(os.environ, {'CHATGPT_REVIEW_BSK': str(pathlib.Path(tmp) / 'missing.exe'), 'BSK_BIN': ''}), \
+                 mock.patch('shutil.which', return_value=None):
+                with self.assertRaises(br.BrowserRelayError):
+                    br.BrowserRelay()
+
 
 if __name__ == '__main__':
     unittest.main()

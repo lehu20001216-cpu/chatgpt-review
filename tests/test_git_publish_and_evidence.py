@@ -73,6 +73,14 @@ class GitRemoteTests(unittest.TestCase):
             wf.check_remote_publish_status(self.work, self.sha, expected_repo_url=str(self.origin)),
             'UNPUSHED',
         )
+        self.assertEqual(
+            wf.check_remote_publish_status(self.work, self.sha, remote='upstream', expected_repo_url=str(upstream)),
+            'PUSHED',
+        )
+        self.assertEqual(
+            wf.check_remote_publish_status(self.work, self.sha, remote='upstream', expected_repo_url=str(self.origin)),
+            'UNKNOWN',
+        )
 
     def test_f013_dry_run_never_fetches_or_mutates_remote_tracking_refs(self):
         git(self.work, 'push', '-u', 'origin', 'main')

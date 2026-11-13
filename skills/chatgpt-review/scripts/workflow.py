@@ -2557,6 +2557,7 @@ def cmd_reparse(
         tx = state.get("active_transaction")
         if not isinstance(tx, dict) or tx.get("applied"):
             raise WorkflowError("No unapplied authoritative response transaction to reparse.")
+        validate_transaction_structure(tx, str(state.get("task_id") or task_dir.name))
         if (tx.get("delivery_status") != "CONFIRMED_USER_TURN"
                 or tx.get("round") != expected_round
                 or tx.get("kind") != expected_kind
