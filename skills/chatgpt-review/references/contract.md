@@ -1,6 +1,6 @@
 # 任务记录与备用 ZIP 契约
 
-v2 默认 GitHub Review，其 PR、完整 SHA 与用户许可流程见 github.md，备用包内副本为 GITHUB_REVIEW.md。下面的 package_id 与压缩预算只用于 ZIP，不替代 GitHub 的 reviewed_head_sha。
+v3 默认 GitHub Review，其 PR、完整 SHA 与用户许可流程见 github.md，备用包内副本为 GITHUB_REVIEW.md。下面的 package_id 与压缩预算只用于 ZIP，不替代 GitHub 的 reviewed_head_sha。
 
 ## 身份与持久记录
 
@@ -8,7 +8,7 @@ v2 默认 GitHub Review，其 PR、完整 SHA 与用户许可流程见 github.md
 
 默认任务目录 handoffs/<task_id> 是执行端维护的权威记录。GitHub 模式如该目录被忽略，可选择用户允许跟踪的记录目录，并在任务入口及 PR 写明实际路径。根 HANDOFF 只做指针，已有他人管理的同名文件保持原样。可选 ZIP CLI 仍按 handoffs/.current-task 定位默认任务；其他记录路径需手动按相同契约打包。审查包总会生成专用根指针。
 
-HANDOFF 的状态使用 PLANNING、EXECUTING、AWAITING_PUSH_APPROVAL、READY_FOR_REVIEW、NEEDS_FIXES、BLOCKED、DONE。状态是核实后的记录，不由打包、测试或推送成功自动推导。状态、任务 ID、round、决策版本与输入 SHA 或包身份应一致。
+HANDOFF 状态可记录 `PLANNING`、`WAITING_USER_DECISION`、`EXECUTING`、`AWAITING_PUSH_APPROVAL`、`READY_FOR_REVIEW`、`BLOCKED` 或 `DONE`。旧的待执行或待修复状态在续接时迁移到 `WAITING_USER_DECISION`。GPT 回复后保存 feedback ID 并等待用户决定；只有用户 `FINISH` 才记录为用户结束，`ACCEPTED`、测试成功或推送成功都不会自动改变任务结论。状态、任务 ID、round、决定和输入 SHA 或包身份应一致。
 
 ## 一包可以独立继续
 
@@ -37,6 +37,8 @@ HANDOFF 的状态使用 PLANNING、EXECUTING、AWAITING_PUSH_APPROVAL、READY_FO
 
 源码范围须足够解释验收行为，包括新增和未跟踪文件、相关调用方、依赖声明和资源。明确包里哪些内容不提供，为什么不提供，是否妨碍审查或运行。默认打包采用过滤后的项目快照；并不保证包含一切。`--include` 是替换默认选择的范围，仍会加入当前任务记录。含排除项或只选部分路径时不得声称完整快照。
 
+显式选择单个文件意味着该文件必须实际入包：敏感、超限、不可读取或其他过滤原因会直接失败，不生成最终 ZIP。选择目录则允许过滤其中子项并记录遗漏。失败不能通过放松安全规则来修复，只能更正选择或提供安全材料。
+
 `PACKAGE_INFO.json` 至少包含 `schema_version`、`task_id`、`round`、`package_id`、`created_at`、Git 可用情况、`selection_scope`、`skipped_paths`、`full_snapshot` 和测试执行说明。SHA256SUMS 对复制进包的实际字节计算。元数据的来源与测试报告版本应可核对；哈希不是测试认证。
 
 每轮携带完整当前记录与选定源码，不能只发 diff，也不能要求审查端回看旧附件。大型项目可分卷上传并共享包身份、文件索引与相对路径；用户未传齐时仅审查已收到部分。只有修改文件、没有接口上下文的包不能支持完整行为验收。
@@ -55,7 +57,9 @@ HANDOFF 的状态使用 PLANNING、EXECUTING、AWAITING_PUSH_APPROVAL、READY_FO
 
 ## 反馈和目标变化
 
-反馈存入 feedback，文件名使用轮次和输入 package_id 或 reviewed_head_sha，保留原文与处理结果。反馈绑定对应版本。发现 ID 跨轮稳定，关闭需要新证据，延期需要理由与用户接受记录。
+每条 GPT 回复存入 feedback，记录完整原文、`fb-<sha256>` 形式的 `feedback_id`、轮次和输入 `reviewed_head_sha` 或 `package_id`。该 ID 绑定任务、轮次、输入 SHA、解析数据与原文哈希。等待用户决定时，将决定绑定 `task_id + feedback_id + round + 输入版本`；拒绝过期、重复、版本漂移或非等待阶段的决定。`CONTINUE` 记录当前用户消息及上下文所明确的非空指令与选中的 finding ID；用户确认紧邻上下文里的清楚范围时无需重复表述。没有 `--finding` 表示没有 finding 被自动采纳，不表示全选。用户也可给出清楚且在授权范围内的独立工作指令。GPT 回复不构成用户决定。
+
+发现 ID 跨轮稳定；处理、争议或延期的理由与证据写入记录。只有新版本证据才能确认问题已修复；延期需记录用户决定。未选中的意见继续保留，不能被分类级别自动接受或丢弃。
 
 目标改变时更新 TASK_BRIEF 的决策版本、目标差异与验收；保留旧决定的简短历史。执行端在新包带上最新目标。ChatGPT 不凭执行端自行扩大目标的说法确认用户授权。
 
