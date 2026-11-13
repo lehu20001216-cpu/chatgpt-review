@@ -323,7 +323,16 @@ def build_check_user_turn_js(request_id: str) -> str:
             const extractPreWrap = (root) => {{
                 const d = (root.childNodes.length === 1 && root.firstElementChild && root.firstElementChild.tagName === 'DIV')
                     ? root.firstElementChild : root;
+                const isEmptyBlock = (el) => {{
+                    if (!el || (el.tagName !== 'P' && el.tagName !== 'DIV')) return false;
+                    if (el.textContent !== '') return false;
+                    for (const c of el.childNodes) {{
+                        if (c.nodeType === 1 && c.tagName !== 'BR') return false;
+                    }}
+                    return true;
+                }};
                 const walk = (node) => {{
+                    if (isEmptyBlock(node)) return '';
                     if (node.nodeType === 3) return node.nodeValue || '';
                     if (node.nodeType !== 1) return '';
                     if (node.tagName === 'BR') return '\\n';
@@ -1222,7 +1231,11 @@ class BrowserRelay:
         last_extract: Dict[str, Any] = {}
 
         while time.time() - start < timeout_secs:
-            extract = self.extract_response_for_request(session_id, request_id)
+            try:
+                extract = self.extract_response_for_request(session_id, request_id)
+            except BrowserRelayError:
+                time.sleep(poll_interval)
+                continue
             last_extract = extract
 
             status = extract.get("status")

@@ -249,6 +249,75 @@ class BrowserGuardTests(unittest.TestCase):
             data = relay.check_user_turn_exists('s', 'R-NOBSK', expected_message=relay.value)
             self.assertTrue(data['hash_matches'])
 
+    def test_f018_empty_paragraph_newline_preserved(self):
+        """F-018: <p>A</p><p><br></p><p>B</p> extracts as 'A\\n\\nB' without extra newline."""
+        import shutil
+        if not shutil.which('node'):
+            self.skipTest('node runtime not available')
+
+        js_code = br.build_check_user_turn_js('REQ-F018')
+        runner = f'''
+const js = {json.dumps(js_code)};
+function makeEl(tag, text = '', attrs = {{}}) {{
+    const children = [];
+    return {{
+        nodeType: tag === '#text' ? 3 : 1,
+        tagName: tag,
+        nodeValue: tag === '#text' ? text : null,
+        textContent: text,
+        childNodes: children,
+        getAttribute: (k) => attrs[k] || null,
+        querySelector: (sel) => {{
+            if (sel.includes('.whitespace-pre-wrap')) return preWrap;
+            return null;
+        }},
+        querySelectorAll: () => [],
+        cloneNode: function() {{ return this; }},
+        matches: (sel) => sel.includes('.whitespace-pre-wrap')
+    }};
+}}
+const preWrap = makeEl('DIV', 'REQ-F018\\nA\\n\\nB');
+const p1 = makeEl('P', 'REQ-F018\\nA'); p1.childNodes.push({{ nodeType: 3, nodeValue: 'REQ-F018\\nA', textContent: 'REQ-F018\\nA', childNodes: [] }});
+const pEmpty = makeEl('P', ''); pEmpty.childNodes.push({{ nodeType: 1, tagName: 'BR', textContent: '', childNodes: [] }});
+const p2 = makeEl('P', 'B'); p2.childNodes.push({{ nodeType: 3, nodeValue: 'B', textContent: 'B', childNodes: [] }});
+preWrap.childNodes.push(p1, pEmpty, p2);
+
+const fakeTurn = {{
+    nodeType: 1,
+    tagName: 'ARTICLE',
+    getAttribute: (k) => k === 'data-message-author-role' ? 'user' : null,
+    querySelector: (sel) => {{
+        if (sel.includes('.whitespace-pre-wrap')) return preWrap;
+        return null;
+    }},
+    querySelectorAll: () => [],
+    textContent: 'REQ-F018\\nA\\n\\nB',
+    matches: () => false,
+    childNodes: [preWrap]
+}};
+
+const mainEl = {{
+    textContent: 'REQ-F018\\nA\\n\\nB',
+    querySelectorAll: (sel) => {{
+        if (sel.includes('article')) return [fakeTurn];
+        return [];
+    }}
+}};
+
+global.document = {{
+    querySelector: (sel) => mainEl
+}};
+
+const res = eval(js);
+console.log(res);
+'''
+        proc = subprocess.run(['node', '-e', runner], capture_output=True, text=True, check=True)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data.get('exists'))
+        self.assertEqual(data.get('userText'), 'REQ-F018\nA\n\nB')
+        expected_raw = 'REQ-F018\nA\n\nB'
+        self.assertEqual(br.canonical_message_sha(data.get('userText')), br.canonical_message_sha(expected_raw))
+
 
 if __name__ == '__main__':
     unittest.main()
