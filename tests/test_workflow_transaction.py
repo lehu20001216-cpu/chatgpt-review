@@ -2,6 +2,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 import pathlib
 import tempfile
 import unittest
@@ -75,6 +76,106 @@ class ReparseSecurityTests(unittest.TestCase):
         with mock.patch.object(wf, 'verify_source_identity',side_effect=AssertionError('should not run')):
             result = wf.execute_exchange(self.task, dry_run=True)
         self.assertEqual(result['status'],'BLOCKED')
+
+    def test_f005_reparse_valid_pinned_response_succeeds(self):
+        valid_reply = (
+            'Reviewed the pinned commit.\n\n'
+            '```json:chatgpt-review\n'
+            + json.dumps({
+                'task_id': 'task-x',
+                'round': 1,
+                'reviewed_head_sha': SHA,
+                'decision': 'CHANGES_REQUESTED',
+                'findings': [{
+                    'id': 'F-001',
+                    'description': 'Sample finding',
+                    'severity': 'P2',
+                    'file': 'skills/chatgpt-review/scripts/workflow.py',
+                    'line': 10,
+                    'evidence': 'Verified in test.',
+                }],
+                'next_action': 'Await user decision.',
+            })
+            + '\n```\n'
+        )
+        raw_bytes = valid_reply.encode('utf-8')
+        self.file.write_bytes(raw_bytes)
+        self.state['active_transaction'] = {
+            'request_id': 'req-task-x-r1-review',
+            'kind': 'review',
+            'round': 1,
+            'head_sha': SHA,
+            'delivery_status': 'CONFIRMED_USER_TURN',
+            'applied': False,
+            'chat_url': self.state['chat_url'],
+            'raw_response_path': 'logs/round-1-review-chatgpt.txt',
+            'raw_response_sha256': hashlib.sha256(raw_bytes).hexdigest(),
+        }
+        wf.save_state(self.task, self.state)
+        with mock.patch.object(wf, 'verify_source_identity'), \
+             mock.patch.object(wf, 'check_remote_publish_status', return_value='PUSHED'):
+            rc = wf.cmd_reparse(self.root, task_id='task-x')
+        self.assertEqual(rc, 0)
+        updated = wf.load_state(self.task)
+        self.assertEqual(updated['stage'], wf.STAGE_WAITING_USER_DECISION)
+        self.assertTrue(updated['active_transaction']['applied'])
+        self.assertIsNotNone(updated.get('last_feedback'))
+        self.assertEqual(updated['last_feedback']['decision'], 'CHANGES_REQUESTED')
+
+    def test_f011_missing_bsk_blocks_without_send_attempted_and_allows_retry(self):
+        (self.task / 'TASK_BRIEF.md').write_text('# Task\n\nFix F-011.\n', encoding='utf-8')
+        self.state.update({
+            'stage': wf.STAGE_WAITING_PLAN,
+            'business_stage': wf.STAGE_WAITING_PLAN,
+            'blocked_from_stage': None,
+            'planning_attempt': 1,
+            'repo_url': 'https://github.com/example/repo',
+            'active_transaction': None,
+        })
+        wf.save_state(self.task, self.state)
+
+        plan_reply = (
+            'Plan ready.\n\n'
+            '```json:chatgpt-review\n'
+            + json.dumps({
+                'task_id': 'task-x',
+                'round': 1,
+                'reviewed_head_sha': SHA,
+                'decision': 'PLAN_READY',
+                'steps': ['Inspect workflow'],
+                'check': 'python -m unittest',
+                'findings': [],
+                'next_action': 'Wait for user decision.',
+            })
+            + '\n```\n'
+        )
+
+        with mock.patch.object(wf, 'check_remote_publish_status', return_value='PUSHED'), \
+             mock.patch.object(wf, 'verify_source_identity'), \
+             mock.patch('shutil.which', return_value=None), \
+             mock.patch.dict(os.environ, {'CHATGPT_REVIEW_BSK': '', 'BSK_BIN': ''}):
+            res1 = wf.execute_exchange(self.task)
+
+        self.assertEqual(res1['status'], 'BLOCKED')
+        self.assertIn('BLOCKED_NO_BROWSER', res1['reason'])
+        st1 = wf.load_state(self.task)
+        self.assertIsNone(st1.get('active_transaction'))
+
+        with mock.patch.object(wf, 'check_remote_publish_status', return_value='PUSHED'), \
+             mock.patch.object(wf, 'verify_source_identity'), \
+             mock.patch.object(wf.BrowserRelay, '__init__', return_value=None), \
+             mock.patch.object(wf.BrowserRelay, 'run_e2e_review', return_value={
+                 'status': 'SUCCESS',
+                 'response_text': plan_reply,
+                 'chat_url': self.state['chat_url'],
+             }) as mock_run:
+            res2 = wf.execute_exchange(self.task)
+
+        self.assertNotEqual(res2.get('status'), 'BLOCKED')
+        mock_run.assert_called_once()
+        self.assertFalse(mock_run.call_args.kwargs.get('skip_send'))
+        st2 = wf.load_state(self.task)
+        self.assertEqual(st2['stage'], wf.STAGE_WAITING_USER_DECISION)
 
 
 if __name__=='__main__':

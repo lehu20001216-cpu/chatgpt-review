@@ -60,6 +60,49 @@ class GitRemoteTests(unittest.TestCase):
         git(self.work,'remote','set-url','origin',str(self.work/'missing.git'))
         self.assertEqual(wf.check_remote_publish_status(self.work,self.sha), 'UNKNOWN')
 
+    def test_f012_non_origin_remote_matching_repo_url_is_pushed(self):
+        upstream = self.work.parent / 'upstream.git'
+        git(self.work.parent, 'init', '--bare', str(upstream))
+        git(self.work, 'remote', 'add', 'upstream', str(upstream))
+        git(self.work, 'push', 'upstream', 'main')
+        self.assertEqual(
+            wf.check_remote_publish_status(self.work, self.sha, expected_repo_url=str(upstream)),
+            'PUSHED',
+        )
+        self.assertEqual(
+            wf.check_remote_publish_status(self.work, self.sha, expected_repo_url=str(self.origin)),
+            'UNPUSHED',
+        )
+
+    def test_f013_dry_run_never_fetches_or_mutates_remote_tracking_refs(self):
+        git(self.work, 'push', '-u', 'origin', 'main')
+        (self.work / 'b.txt').write_text('second', encoding='utf-8')
+        git(self.work, 'add', 'b.txt')
+        git(self.work, 'commit', '-m', 'second')
+        second_sha = git(self.work, 'rev-parse', 'HEAD')
+        # Push an extra branch on origin that local work does not have, then run allow_fetch=False
+        git(self.work, 'push', 'origin', 'HEAD:refs/heads/extra')
+        refs_before = git(self.work, 'show-ref')
+        status = wf.check_remote_publish_status(
+            self.work, second_sha, expected_repo_url=str(self.origin), allow_fetch=False
+        )
+        refs_after = git(self.work, 'show-ref')
+        self.assertEqual(status, 'PUSHED')
+        self.assertEqual(refs_before, refs_after)
+
+        # Even when commit is not a branch tip (only an ancestor), allow_fetch=False must not fetch
+        (self.work / 'c.txt').write_text('third', encoding='utf-8')
+        git(self.work, 'add', 'c.txt')
+        git(self.work, 'commit', '-m', 'third')
+        git(self.work, 'push', 'origin', 'HEAD:refs/heads/extra')
+        refs_before_2 = git(self.work, 'show-ref')
+        status_2 = wf.check_remote_publish_status(
+            self.work, second_sha, expected_repo_url=str(self.origin), allow_fetch=False
+        )
+        refs_after_2 = git(self.work, 'show-ref')
+        self.assertEqual(status_2, 'UNKNOWN')
+        self.assertEqual(refs_before_2, refs_after_2)
+
 
 class TestEvidenceTests(unittest.TestCase):
     def evidence(self, **overrides):

@@ -637,9 +637,19 @@ class BrowserRelay:
     """Manages browser interaction for ChatGPT review exchange using bsk CLI."""
 
     def __init__(self, bsk_executable: Optional[str] = None):
-        self.bsk = bsk_executable or shutil.which("bsk")
+        candidate = bsk_executable or os.environ.get("CHATGPT_REVIEW_BSK") or os.environ.get("BSK_BIN")
+        if candidate:
+            cand_path = Path(candidate)
+            if cand_path.is_file():
+                self.bsk = str(cand_path)
+            else:
+                self.bsk = shutil.which(candidate)
+        else:
+            self.bsk = shutil.which("bsk")
         if not self.bsk:
-            raise BrowserRelayError("bsk executable not found; supply --bsk or install bsk on PATH")
+            raise BrowserRelayError(
+                "bsk executable not found; supply --bsk, set CHATGPT_REVIEW_BSK/BSK_BIN, or install bsk on PATH"
+            )
         self._send_clicked = False
 
     def _run_bsk(self, *args: str, timeout: Optional[int] = None) -> subprocess.CompletedProcess[str]:

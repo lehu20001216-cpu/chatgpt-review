@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional, Tuple
 try:
     from .browser_relay import (
         BrowserRelay,
+        BrowserRelayError,
         normalize_model_identifier,
         validate_chatgpt_origin,
         validate_conversation_url,
@@ -37,6 +38,7 @@ except ImportError:
     sys.path.insert(0, str(SCRIPT_DIR))
     from browser_relay import (
         BrowserRelay,
+        BrowserRelayError,
         normalize_model_identifier,
         validate_chatgpt_origin,
         validate_conversation_url,
@@ -384,16 +386,49 @@ def detect_remote_repo_url(project_path: Path) -> Optional[str]:
     return None
 
 
+def _resolve_target_remote(
+    project_path: Path,
+    remote: Optional[str],
+    expected_repo_url: Optional[str],
+) -> Optional[str]:
+    if remote:
+        return remote
+    if not expected_repo_url:
+        return "origin"
+    target_norm = sanitize_and_normalize_repo_url(expected_repo_url)
+    proc = subprocess.run(
+        ["git", "remote", "-v"],
+        cwd=project_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if proc.returncode != 0:
+        return None
+    matches: List[str] = []
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and sanitize_and_normalize_repo_url(parts[1]) == target_norm:
+            if parts[0] not in matches:
+                matches.append(parts[0])
+    if not matches:
+        return None
+    return "origin" if "origin" in matches else matches[0]
+
+
 def check_remote_publish_status(
-    project_path: Path, sha: str, remote: str = "origin",
-    expected_repo_url: Optional[str] = None,
+    project_path: Path, sha: str, remote: Optional[str] = None,
+    expected_repo_url: Optional[str] = None, allow_fetch: bool = True,
 ) -> str:
     """Return PUSHED / UNPUSHED / UNKNOWN using live target remote refs, never cached refs."""
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
         return "UNKNOWN"
     try:
+        target_remote = _resolve_target_remote(project_path, remote, expected_repo_url)
+        if not target_remote:
+            return "UNKNOWN"
         remote_result = subprocess.run(
-            ["git", "remote", "get-url", remote], cwd=project_path,
+            ["git", "remote", "get-url", target_remote], cwd=project_path,
             capture_output=True, text=True, timeout=10,
         )
         if remote_result.returncode != 0:
@@ -401,7 +436,7 @@ def check_remote_publish_status(
         if expected_repo_url and sanitize_and_normalize_repo_url(remote_result.stdout) != sanitize_and_normalize_repo_url(expected_repo_url):
             return "UNKNOWN"
         fresh = subprocess.run(
-            ["git", "ls-remote", "--heads", remote], cwd=project_path,
+            ["git", "ls-remote", "--heads", target_remote], cwd=project_path,
             capture_output=True, text=True, timeout=20,
         )
         if fresh.returncode != 0:
@@ -411,9 +446,11 @@ def check_remote_publish_status(
             return "UNPUSHED"
         if sha.lower() in {tip.lower() for tip in tips}:
             return "PUSHED"
+        if not allow_fetch:
+            return "UNKNOWN"
         # Fetch only the named remote, pruning stale refs; this does not push or alter the worktree.
         update = subprocess.run(
-            ["git", "fetch", "--no-tags", "--prune", remote], cwd=project_path,
+            ["git", "fetch", "--no-tags", "--prune", target_remote], cwd=project_path,
             capture_output=True, text=True, timeout=90,
         )
         if update.returncode != 0:
@@ -433,7 +470,7 @@ def check_remote_publish_status(
 
 
 def check_commit_pushed(
-    project_path: Path, sha: str, remote: str = "origin",
+    project_path: Path, sha: str, remote: Optional[str] = None,
     expected_repo_url: Optional[str] = None,
 ) -> bool:
     """Backward-compatible verified-only boolean; UNKNOWN is never treated as pushed."""
@@ -2025,7 +2062,12 @@ def execute_exchange(
 
         # Source identity verification at exchange entry point
         state["commit_publish_status"] = check_remote_publish_status(
-            root, state.get("head_sha", ""), expected_repo_url=state.get("repo_url"))
+            root,
+            state.get("head_sha", ""),
+            remote=state.get("remote"),
+            expected_repo_url=state.get("repo_url"),
+            allow_fetch=not dry_run,
+        )
         is_plan_stage = (effective_stage == STAGE_WAITING_PLAN)
         commit_pushed = (state.get("commit_publish_status") == "PUSHED")
         allow_untracked = is_plan_stage and commit_pushed
@@ -2165,6 +2207,18 @@ def execute_exchange(
             save_state(task_dir, state)
             return {"status": "BLOCKED", "reason": err_msg}
 
+        relay = None
+        if _test_transport_response is None:
+            try:
+                relay = BrowserRelay()
+            except BrowserRelayError as exc:
+                err_msg = f"BLOCKED_NO_BROWSER: {exc}"
+                state["stage"] = STAGE_BLOCKED
+                state["blocked_from_stage"] = state.get("business_stage")
+                state["next_action"] = err_msg
+                save_state(task_dir, state)
+                return {"status": "BLOCKED", "reason": err_msg}
+
         if not is_recovery:
             if chat_url:
                 update_chat_url(task_dir, chat_url)
@@ -2245,7 +2299,6 @@ def execute_exchange(
             active_tx["delivery_status"] = "CONFIRMED_USER_TURN"
             save_state(task_dir, state)
         else:
-            relay = BrowserRelay()
             res = relay.run_e2e_review(
                 task_id=state["task_id"],
                 message=message,
