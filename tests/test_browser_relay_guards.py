@@ -18,7 +18,8 @@ spec.loader.exec_module(br)
 
 class FakeRelay(br.BrowserRelay):
     def __init__(self):
-        super().__init__(bsk_executable='bsk')
+        with mock.patch('shutil.which', return_value='/mock/bsk'):
+            super().__init__(bsk_executable='/mock/bsk')
         self.calls = []
         self.javascript = []
         self.value = ''
@@ -195,8 +196,9 @@ class BrowserGuardTests(unittest.TestCase):
             with self.assertRaises(br.DeliveryError):
                 relay.send_prompt('s', expected_message, 'R')
 
-    def test_evaluate_retries_control_context_with_auto_and_expect(self):
-        relay = br.BrowserRelay(bsk_executable='bsk')
+    def test_f016_retry_uses_fresh_observation(self):
+        with mock.patch('shutil.which', return_value='/mock/bsk'):
+            relay = br.BrowserRelay(bsk_executable='/mock/bsk')
         recorded_cmds = []
 
         def fake_run_bsk(*args, timeout=15):
@@ -206,9 +208,15 @@ class BrowserGuardTests(unittest.TestCase):
                     return subprocess.CompletedProcess(args, 0, stdout=json.dumps({'context_id': 'ctx-1', 'observation_id': 'obs-1'}), stderr='')
                 return subprocess.CompletedProcess(args, 0, stdout=json.dumps({'context_id': 'ctx-2', 'observation_id': 'obs-2'}), stderr='')
             if args[0] == 'evaluate':
-                if '--observation' in args:
+                if '--observation' not in args:
+                    return subprocess.CompletedProcess(args, 1, stdout='', stderr='error: observation_required in target policy without observation')
+                if '--context' in args and args[args.index('--context') + 1] == 'ctx-1':
                     return subprocess.CompletedProcess(args, 1, stdout='', stderr='error: the control context no longer belongs to the current document or control state')
-                return subprocess.CompletedProcess(args, 0, stdout='OK_RESULT', stderr='')
+                if '--context' in args and args[args.index('--context') + 1] == 'ctx-2':
+                    if '--observation' in args and args[args.index('--observation') + 1] == 'obs-2':
+                        return subprocess.CompletedProcess(args, 0, stdout='OK_RESULT', stderr='')
+                    return subprocess.CompletedProcess(args, 1, stdout='', stderr='error: observation mismatch')
+                return subprocess.CompletedProcess(args, 1, stdout='', stderr='error: invalid context')
             return subprocess.CompletedProcess(args, 0, stdout='', stderr='')
 
         with mock.patch.object(relay, '_run_bsk', side_effect=fake_run_bsk), \
@@ -218,11 +226,28 @@ class BrowserGuardTests(unittest.TestCase):
         self.assertEqual(res, 'OK_RESULT')
         eval_cmds = [c for c in recorded_cmds if c[0] == 'evaluate']
         self.assertEqual(len(eval_cmds), 2)
+        # Attempt 1: ctx-1, obs-1, no expect
         self.assertIn('--observation', eval_cmds[0])
-        self.assertNotIn('--observation', eval_cmds[1])
-        self.assertIn('--expect', eval_cmds[1])
+        self.assertEqual(eval_cmds[0][eval_cmds[0].index('--observation') + 1], 'obs-1')
+        self.assertNotIn('--expect', eval_cmds[0])
+        # Attempt 2: ctx-2, obs-2, fresh observation used, no expect
+        self.assertIn('--observation', eval_cmds[1])
+        self.assertEqual(eval_cmds[1][eval_cmds[1].index('--observation') + 1], 'obs-2')
+        self.assertEqual(eval_cmds[1][eval_cmds[1].index('--context') + 1], 'ctx-2')
+        self.assertNotIn('--expect', eval_cmds[1])
         sync_cmds = [c for c in recorded_cmds if c[:2] == ('cooperate', '--session') and 'sync' in c]
         self.assertEqual(sync_cmds[1][sync_cmds[1].index('--policy') + 1], 'auto')
+
+    def test_browser_relay_guards_without_bsk_on_path(self):
+        """F-017: Unit tests can construct and run FakeRelay without bsk on host PATH."""
+        import os
+        with mock.patch.dict(os.environ, {'BSK_BIN': '', 'CHATGPT_REVIEW_BSK': ''}), \
+             mock.patch('shutil.which', return_value=None):
+            relay = FakeRelay()
+            self.assertEqual(relay.bsk, '/mock/bsk')
+            relay.value = 'request_id=R-NOBSK\nbody'
+            data = relay.check_user_turn_exists('s', 'R-NOBSK', expected_message=relay.value)
+            self.assertTrue(data['hash_matches'])
 
 
 if __name__ == '__main__':

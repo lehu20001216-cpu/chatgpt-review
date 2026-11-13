@@ -320,8 +320,37 @@ def build_check_user_turn_js(request_id: str) -> str:
             const clone = targetEl.cloneNode(true);
             const toRemove = clone.querySelectorAll('button, svg, .sr-only, [data-testid*="edit"], [aria-label*="Edit"], [aria-label*="编辑"]');
             toRemove.forEach(b => b.remove());
+            const extractPreWrap = (root) => {{
+                const d = (root.childNodes.length === 1 && root.firstElementChild && root.firstElementChild.tagName === 'DIV')
+                    ? root.firstElementChild : root;
+                const walk = (node) => {{
+                    if (node.nodeType === 3) return node.nodeValue || '';
+                    if (node.nodeType !== 1) return '';
+                    if (node.tagName === 'BR') return '\\n';
+                    let s = '';
+                    for (const c of node.childNodes) s += walk(c);
+                    return s;
+                }};
+                let out = '';
+                let prevWasBlock = false;
+                for (const ch of d.childNodes) {{
+                    if (ch.nodeType === 1 && ch.getAttribute && ch.getAttribute('data-markdown-copy') === 'blank-lines') {{
+                        if (prevWasBlock) out += '\\n';
+                        out += ch.textContent || '\\n';
+                        prevWasBlock = false;
+                    }} else if (ch.nodeType === 1 && (ch.tagName === 'P' || ch.tagName === 'DIV')) {{
+                        if (prevWasBlock) out += '\\n';
+                        out += walk(ch);
+                        prevWasBlock = true;
+                    }} else {{
+                        out += walk(ch);
+                        prevWasBlock = false;
+                    }}
+                }}
+                return out;
+            }};
             const txt = (targetEl.matches && targetEl.matches('.whitespace-pre-wrap')
-                         ? (targetEl.innerText || targetEl.textContent || '')
+                         ? (extractPreWrap(clone) || targetEl.innerText || targetEl.textContent || '')
                          : (clone.textContent || clone.innerText || '')).trim();
             if (txt.includes({escaped_req}) || (t.node.textContent || '').includes({escaped_req})) {{
                 matchedUserTurns.push({{ text: txt || t.node.textContent || '' }});
@@ -832,7 +861,7 @@ class BrowserRelay:
 
     def evaluate(self, session_id: str, expression: str, timeout: int = 15) -> str:
         # BSK 0.4.x requires active cooperation context and observation on shared tabs
-        for attempt in range(3):
+        for attempt in range(6):
             self._run_bsk("cooperate", "--session", session_id, "wait", "--timeout-ms", "1000", timeout=5)
             policy = "target" if attempt == 0 else "auto"
             sync_args = ["cooperate", "--session", session_id, "sync", "--policy", policy]
@@ -840,22 +869,27 @@ class BrowserRelay:
                 sync_args.append("--settle")
             sync_args.append("--json")
             sync_res = self._run_bsk(*sync_args, timeout=12)
-            cmd = ["evaluate", "--session", session_id, "--timeout", f"{timeout}s"]
-            if sync_res.returncode == 0:
-                try:
-                    sync_json = json.loads(sync_res.stdout)
-                    ctx_id = sync_json.get("context_id")
-                    obs_id = sync_json.get("observation_id") or sync_json.get("observation", {}).get("observation_id")
-                    if ctx_id:
-                        cmd.extend(["--context", str(ctx_id)])
-                    if attempt == 0 and obs_id:
-                        cmd.extend(["--observation", str(obs_id)])
-                    elif attempt > 0:
-                        cmd.extend(["--expect", "[]"])
-                except Exception:
-                    pass
-            cmd.append(expression)
+            if sync_res.returncode != 0:
+                err = sync_res.stderr.lower() or sync_res.stdout.lower()
+                if attempt < 5 and ("control" in err or "observation" in err or "busy" in err or "settle" in err):
+                    time.sleep(0.6)
+                    continue
+                raise BrowserRelayError(f"cooperate sync failed during evaluate: {sync_res.stderr.strip() or sync_res.stdout.strip()}")
 
+            try:
+                sync_json = json.loads(sync_res.stdout)
+                ctx_id = sync_json.get("context_id")
+                obs_id = sync_json.get("observation_id") or sync_json.get("observation", {}).get("observation_id")
+            except Exception as e:
+                raise BrowserRelayError(f"Failed to parse cooperate sync JSON during evaluate: {e}")
+
+            if not ctx_id or not obs_id:
+                if attempt < 5:
+                    time.sleep(0.6)
+                    continue
+                raise BrowserRelayError(f"cooperate sync missing required credentials (context_id={ctx_id}, observation_id={obs_id})")
+
+            cmd = ["evaluate", "--session", session_id, "--timeout", f"{timeout}s", "--context", str(ctx_id), "--observation", str(obs_id), expression]
             proc = self._run_bsk(*cmd, timeout=timeout + 5)
             if proc.returncode == 0:
                 return proc.stdout.strip()
@@ -870,7 +904,7 @@ class BrowserRelay:
                 or "control state" in err
                 or "cooperate sync" in err
             ):
-                time.sleep(1.5)
+                time.sleep(0.6)
                 continue
             break
 
